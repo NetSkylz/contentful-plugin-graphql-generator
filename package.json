@@ -22,7 +22,8 @@
     "deploy": "npm run build && npm run upload",
     "install-app": "contentful-app-scripts install",
     "open-settings": "contentful-app-scripts open-settings",
-    "deploy-ci": "npm run build && npm run upload-ci"
+    "deploy-ci": "npm run build && npm run upload-ci",
+    "setup-app": "node scripts/setup-app.mjs"
   },
   "dependencies": {
     "@contentful/app-sdk": "4.58.2",
