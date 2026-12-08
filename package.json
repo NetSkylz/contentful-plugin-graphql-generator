@@ -1,0 +1,40 @@
+{
+  "name": "contentful-graphql-query-generator",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A Contentful App Framework page app that generates GraphQL queries from the current environment content model.",
+  "homepage": ".",
+  "scripts": {
+    "start": "vite --host 0.0.0.0",
+    "dev": "vite --host 0.0.0.0",
+    "build": "tsc -b && vite build",
+    "preview": "vite preview --host 0.0.0.0",
+    "test": "vitest run",
+    "create-app-definition": "contentful-app-scripts create-app-definition",
+    "upload": "contentful-app-scripts upload",
+    "upload-ci": "contentful-app-scripts upload --ci",
+    "activate": "contentful-app-scripts activate"
+  },
+  "dependencies": {
+    "@contentful/app-sdk": "4.58.2",
+    "@contentful/f36-components": "6.10.0",
+    "@contentful/f36-icons": "6.10.0",
+    "@contentful/f36-tokens": "6.1.2",
+    "@contentful/react-apps-toolkit": "2.0.1",
+    "react": "19.2.7",
+    "react-dom": "19.2.7"
+  },
+  "devDependencies": {
+    "@contentful/app-scripts": "3.0.1",
+    "@testing-library/jest-dom": "6.9.1",
+    "@testing-library/react": "16.3.2",
+    "@types/react": "19.2.17",
+    "@types/react-dom": "19.2.3",
+    "@vitejs/plugin-react": "6.0.2",
+    "graphql": "^16.15.0",
+    "jsdom": "29.1.1",
+    "typescript": "6.0.3",
+    "vite": "8.0.16",
+    "vitest": "4.1.8"
+  }
+}
