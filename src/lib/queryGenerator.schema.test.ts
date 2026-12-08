@@ -61,7 +61,13 @@ const contentTypes: ContentfulContentType[] = [
     fields: [
       { id: 'name', name: 'Name', type: 'Symbol' },
       { id: 'avatar', name: 'Avatar', type: 'Link', linkType: 'Asset' },
-      { id: 'favoritePost', name: 'Favorite post', type: 'Link', linkType: 'Entry', validations: [{ linkContentType: ['blog-post'] }] },
+      {
+        id: 'favoritePost',
+        name: 'Favorite post',
+        type: 'Link',
+        linkType: 'Entry',
+        validations: [{ linkContentType: ['blog-post'] }],
+      },
     ],
   },
   {
@@ -148,13 +154,13 @@ const schema = buildSchema(/* GraphQL */ `
     meta: JSON
     tags: [String]
     heroImage: Asset
-    galleryCollection: AssetCollection
+    galleryCollection(limit: Int): AssetCollection
     author: Author
     mainBlock: BlogPostMainBlock
     related: Entry
     store: ContentTypeLocation
-    blocksCollection: BlogPostBlocksCollection
-    authorsCollection: BlogPostAuthorsCollection
+    blocksCollection(limit: Int): BlogPostBlocksCollection
+    authorsCollection(limit: Int): BlogPostAuthorsCollection
     content: BlogPostContent
     summary: BlogPostSummary
   }
@@ -251,17 +257,17 @@ const schema = buildSchema(/* GraphQL */ `
 
   type Query {
     blogPost(id: String!): BlogPost
-    blogPostCollection: BlogPostCollection
+    blogPostCollection(limit: Int): BlogPostCollection
     author(id: String!): Author
-    authorCollection: AuthorCollection
+    authorCollection(limit: Int): AuthorCollection
     heroBanner(id: String!): HeroBanner
-    heroBannerCollection: HeroBannerCollection
+    heroBannerCollection(limit: Int): HeroBannerCollection
     quoteBlock(id: String!): QuoteBlock
-    quoteBlockCollection: QuoteBlockCollection
+    quoteBlockCollection(limit: Int): QuoteBlockCollection
     contentTypeLocation(id: String!): ContentTypeLocation
-    contentTypeLocationCollection: ContentTypeLocationCollection
+    contentTypeLocationCollection(limit: Int): ContentTypeLocationCollection
     contentType3DModel(id: String!): ContentType3DModel
-    contentType3DModelCollection: ContentType3DModelCollection
+    contentType3DModelCollection(limit: Int): ContentType3DModelCollection
   }
 `);
 
@@ -309,7 +315,7 @@ describe('field rendering', () => {
   });
 
   it('selects sys through ... on Entry when a union reference is not expanded', () => {
-    expect(body(1)).toContain('mainBlock {\n  ... on Entry {\n    sys {\n      id\n    }\n  }\n}');
+    expect(body(1)).toContain('mainBlock {\n  ... on Entry {\n    sys {\n      id\n    }\n  }\n  __typename\n}');
   });
 
   it('skips omitted fields', () => {

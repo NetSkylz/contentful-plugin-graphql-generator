@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useState } from 'react';
+import type { PageAppSDK } from '@contentful/app-sdk';
 import {
   Badge,
   Box,
+  Button,
   ButtonGroup,
   Card,
   Checkbox,
-  CopyButton,
   Flex,
   FormControl,
   Grid,
@@ -19,34 +20,28 @@ import {
   ToggleButton,
 } from '@contentful/f36-components';
 import tokens from '@contentful/f36-tokens';
-import { generateQuery, type ContentfulContentType, type OutputMode, type QueryMode } from './lib/queryGenerator';
+import { locations } from '@contentful/app-sdk';
+import { GraphqlCode } from './components/GraphqlCode';
+import { loadPublishedContentTypes } from './lib/loadContentTypes';
+import {
+  DEFAULT_COLLECTION_LIMIT,
+  formatKb,
+  generateQuery,
+  QUERY_COMPLEXITY_LIMIT,
+  QUERY_SIZE_LIMIT_BYTES,
+  type ContentfulContentType,
+  type OutputMode,
+  type QueryMode,
+} from './lib/queryGenerator';
 import { sampleContentTypes } from './lib/sampleContentTypes';
 
-interface ContentfulSdk {
-  ids?: {
-    space?: string;
-    environment?: string;
-  };
-  location?: {
-    is?: (location: string) => boolean;
-  };
-  cma?: {
-    contentType?: {
-      getMany: (params: unknown) => Promise<{ items?: ContentfulContentType[] }>;
-    };
-  };
-  notifier?: {
-    success?: (message: string) => void;
-    error?: (message: string) => void;
-  };
-}
-
 interface AppProps {
-  sdk?: ContentfulSdk;
+  /** Absent when the app is opened outside Contentful (local preview with the sample model). */
+  sdk?: PageAppSDK;
 }
 
-const PAGE_LOCATION = 'page';
 const DEPTHS = [1, 2, 3, 4];
+const COLLECTION_LIMITS = [1, 5, 10, 20, 50, 100, 1000];
 
 export function App({ sdk }: AppProps) {
   const [contentTypes, setContentTypes] = useState<ContentfulContentType[]>([]);
@@ -54,13 +49,16 @@ export function App({ sdk }: AppProps) {
   const [queryMode, setQueryMode] = useState<QueryMode>('collection');
   const [outputMode, setOutputMode] = useState<OutputMode>('full');
   const [depth, setDepth] = useState(1);
-  const [includeEntryMetadata, setIncludeEntryMetadata] = useState(true);
+  const [includeEntryMetadata, setIncludeEntryMetadata] = useState(false);
   const [includeAdditionalSystemFields, setIncludeAdditionalSystemFields] = useState(false);
+  const [rootCollectionLimit, setRootCollectionLimit] = useState(DEFAULT_COLLECTION_LIMIT);
+  const [nestedCollectionLimit, setNestedCollectionLimit] = useState(DEFAULT_COLLECTION_LIMIT);
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
+  const [loadNotices, setLoadNotices] = useState<string[]>([]);
 
   const isContentfulRuntime = Boolean(sdk);
-  const isPageLocation = sdk?.location?.is ? sdk.location.is(PAGE_LOCATION) : true;
+  const isPageLocation = sdk ? sdk.location.is(locations.LOCATION_PAGE) : true;
 
   useEffect(() => {
     let isMounted = true;
@@ -69,7 +67,7 @@ export function App({ sdk }: AppProps) {
       setIsLoading(true);
       setLoadError('');
 
-      if (!sdk?.cma?.contentType?.getMany) {
+      if (!sdk) {
         if (isMounted) {
           setContentTypes(sampleContentTypes);
           setSelectedContentTypeId((current) => current || sampleContentTypes[0]?.sys.id || '');
@@ -79,20 +77,15 @@ export function App({ sdk }: AppProps) {
       }
 
       try {
-        const response = await sdk.cma.contentType.getMany({
-          spaceId: sdk.ids?.space,
-          environmentId: sdk.ids?.environment,
-          query: { limit: 1000 },
-        });
-
-        const fetchedContentTypes = [...(response.items ?? [])].sort((a, b) => a.name.localeCompare(b.name));
+        const loaded = await loadPublishedContentTypes(sdk);
 
         if (isMounted) {
-          setContentTypes(fetchedContentTypes);
+          setContentTypes(loaded.contentTypes);
+          setLoadNotices(loaded.notices);
           setSelectedContentTypeId((current) =>
-            current && fetchedContentTypes.some((contentType) => contentType.sys.id === current)
+            current && loaded.contentTypes.some((contentType) => contentType.sys.id === current)
               ? current
-              : (fetchedContentTypes[0]?.sys.id ?? ''),
+              : (loaded.contentTypes[0]?.sys.id ?? ''),
           );
           setIsLoading(false);
         }
@@ -123,10 +116,35 @@ export function App({ sdk }: AppProps) {
             depth,
             includeEntryMetadata,
             includeAdditionalSystemFields,
+            rootCollectionLimit,
+            nestedCollectionLimit,
           })
         : null,
-    [contentTypes, depth, includeAdditionalSystemFields, includeEntryMetadata, outputMode, queryMode, selectedContentTypeId],
+    [
+      contentTypes,
+      depth,
+      includeAdditionalSystemFields,
+      includeEntryMetadata,
+      nestedCollectionLimit,
+      outputMode,
+      queryMode,
+      rootCollectionLimit,
+      selectedContentTypeId,
+    ],
   );
+
+  async function copy(text: string, label: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      if (sdk) {
+        sdk.notifier.success(`${label} copied to clipboard.`);
+      }
+    } catch {
+      if (sdk) {
+        sdk.notifier.error('Clipboard access was blocked.');
+      }
+    }
+  }
 
   const selectedContentType = contentTypes.find((contentType) => contentType.sys.id === selectedContentTypeId);
   const activeFieldCount = selectedContentType?.fields.filter((field) => !field.omitted && !field.disabled).length ?? 0;
@@ -152,6 +170,12 @@ export function App({ sdk }: AppProps) {
             )}
 
             {!isPageLocation && <Note variant="warning">This app is configured for the dedicated Page location.</Note>}
+
+            {loadNotices.map((notice) => (
+              <Note key={notice} variant="neutral">
+                {notice}
+              </Note>
+            ))}
 
             {loadError && (
               <Note variant="negative" title="Content types could not be loaded">
@@ -207,9 +231,23 @@ export function App({ sdk }: AppProps) {
               onChange={(value) => setDepth(Number(value))}
             />
 
+            <Flex gap="spacingS">
+              {queryMode === 'collection' && (
+                <LimitSelect label="Root limit" value={rootCollectionLimit} onChange={setRootCollectionLimit} />
+              )}
+              <LimitSelect
+                label="Nested collections limit"
+                value={nestedCollectionLimit}
+                onChange={setNestedCollectionLimit}
+              />
+            </Flex>
+
             <Stack flexDirection="column" alignItems="flex-start" spacing="spacingXs">
-              <Checkbox isChecked={includeEntryMetadata} onChange={(event) => setIncludeEntryMetadata(event.target.checked)}>
-                Add entry metadata (sys.id and __typename)
+              <Checkbox
+                isChecked={includeEntryMetadata}
+                onChange={(event) => setIncludeEntryMetadata(event.target.checked)}
+              >
+                Add sys.id and __typename to expanded entries
               </Checkbox>
               <Checkbox
                 isChecked={includeAdditionalSystemFields}
@@ -227,20 +265,42 @@ export function App({ sdk }: AppProps) {
               <Heading as="h2" marginBottom="none">
                 {selectedContentType?.name ?? 'No content type selected'}
               </Heading>
-              <CopyButton
-                value={generated?.query ?? ''}
-                isDisabled={!generated?.query}
-                tooltipText="Copy query"
-                tooltipCopiedText="Query copied"
-                onCopy={() => sdk?.notifier?.success?.('Query copied to clipboard.')}
-              />
+              <ButtonGroup variant="spaced" spacing="spacingXs">
+                <Button
+                  size="small"
+                  isDisabled={!generated?.query}
+                  onClick={() => generated && void copy(generated.minifiedQuery, 'Minified query')}
+                >
+                  Copy minified
+                </Button>
+                <Button
+                  size="small"
+                  variant="primary"
+                  isDisabled={!generated?.query}
+                  onClick={() => generated && void copy(generated.query, 'Query')}
+                >
+                  Copy
+                </Button>
+              </ButtonGroup>
             </Flex>
 
             <Grid columns={4} columnGap="spacingS" aria-label="Query metrics">
-              <Metric label="Estimated complexity" value={generated?.metrics.estimatedComplexity ?? 0} />
-              <Metric label="Lines" value={generated?.metrics.lineCount ?? 0} />
-              <Metric label="Fields" value={generated?.metrics.selectedFieldCount ?? 0} />
-              <Metric label="References" value={generated?.metrics.referenceCount ?? 0} />
+              <Metric
+                label={`Complexity (max ${QUERY_COMPLEXITY_LIMIT.toLocaleString('en-US')})`}
+                value={(generated?.metrics.complexity ?? 0).toLocaleString('en-US')}
+                isOverLimit={(generated?.metrics.complexity ?? 0) > QUERY_COMPLEXITY_LIMIT}
+              />
+              <Metric
+                label="Size (max 8 KB)"
+                value={formatKb(generated?.metrics.byteSize ?? 0)}
+                isOverLimit={(generated?.metrics.byteSize ?? 0) > QUERY_SIZE_LIMIT_BYTES}
+              />
+              <Metric
+                label="Minified size"
+                value={formatKb(generated?.metrics.minifiedByteSize ?? 0)}
+                isOverLimit={(generated?.metrics.minifiedByteSize ?? 0) > QUERY_SIZE_LIMIT_BYTES}
+              />
+              <Metric label="Lines" value={String(generated?.metrics.lineCount ?? 0)} />
             </Grid>
 
             {generated?.warnings.length ? (
@@ -276,7 +336,7 @@ export function App({ sdk }: AppProps) {
                   color: tokens.gray900,
                 }}
               >
-                <code>{generated?.query || 'No query generated.'}</code>
+                {generated?.query ? <GraphqlCode code={generated.query} /> : <code>No query generated.</code>}
               </Box>
             )}
           </Stack>
@@ -316,13 +376,40 @@ function SegmentedControl<T extends string>({ label, helpText, value, options, o
   );
 }
 
-function Metric({ label, value }: { label: string; value: number }) {
+function LimitSelect({ label, value, onChange }: { label: string; value: number; onChange: (value: number) => void }) {
   return (
-    <Box padding="spacingS" style={{ border: `1px solid ${tokens.gray200}`, borderRadius: tokens.borderRadiusMedium }}>
+    <FormControl marginBottom="none">
+      <FormControl.Label>{label}</FormControl.Label>
+      <Select size="small" value={String(value)} onChange={(event) => onChange(Number(event.target.value))}>
+        {COLLECTION_LIMITS.map((limit) => (
+          <Select.Option key={limit} value={String(limit)}>
+            {limit}
+          </Select.Option>
+        ))}
+      </Select>
+    </FormControl>
+  );
+}
+
+function Metric({ label, value, isOverLimit = false }: { label: string; value: string; isOverLimit?: boolean }) {
+  return (
+    <Box
+      padding="spacingS"
+      style={{
+        border: `1px solid ${isOverLimit ? tokens.red400 : tokens.gray200}`,
+        borderRadius: tokens.borderRadiusMedium,
+        background: isOverLimit ? tokens.red100 : undefined,
+      }}
+    >
       <Text as="div" fontColor="gray600" fontSize="fontSizeS">
         {label}
       </Text>
-      <Text as="div" fontWeight="fontWeightDemiBold" fontSize="fontSizeXl">
+      <Text
+        as="div"
+        fontWeight="fontWeightDemiBold"
+        fontSize="fontSizeXl"
+        fontColor={isOverLimit ? 'red600' : 'gray900'}
+      >
         {value}
       </Text>
     </Box>

@@ -26,7 +26,13 @@ export const sampleContentTypes: ContentfulContentType[] = [
       { id: 'name', name: 'Name', type: 'Symbol' },
       { id: 'bio', name: 'Bio', type: 'Text' },
       { id: 'avatar', name: 'Avatar', type: 'Link', linkType: 'Asset' },
-      { id: 'featuredPost', name: 'Featured Post', type: 'Link', linkType: 'Entry', validations: [{ linkContentType: ['blogPost'] }] },
+      {
+        id: 'featuredPost',
+        name: 'Featured Post',
+        type: 'Link',
+        linkType: 'Entry',
+        validations: [{ linkContentType: ['blogPost'] }],
+      },
     ],
   },
   {

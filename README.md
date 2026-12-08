@@ -18,22 +18,35 @@ Contentful it loads the content types of the current environment through the App
 
 ## Scripts
 
-| Command | What it does |
-| --- | --- |
-| `npm run dev` | Start the Vite dev server |
-| `npm test` | Run the test suite once (Vitest) |
-| `npm run build` | Type-check (`tsc -b`) and build into `dist/` |
-| `npm run preview` | Serve the production build locally |
-| `npm run create-app-definition` | Create the app definition in your Contentful organization |
-| `npm run upload` | Upload `dist/` as a new app bundle |
+| Command                         | What it does                                                    |
+| ------------------------------- | --------------------------------------------------------------- |
+| `npm run dev`                   | Start the Vite dev server                                       |
+| `npm test`                      | Run the test suite once (Vitest)                                |
+| `npm run check`                 | Type-check, lint, check formatting and run the tests (as in CI) |
+| `npm run format`                | Format every file with Prettier                                 |
+| `npm run build`                 | Type-check (`tsc -b`) and build into `dist/`                    |
+| `npm run create-app-definition` | Create the app definition in your Contentful organization       |
+| `npm run deploy`                | Build and upload `dist/` as the active app bundle               |
+| `npm run install-app`           | Open the picker to install the app in a space and environment   |
 
-## Deploying to Contentful
+## Installing in Contentful
 
-1. `npm run create-app-definition` once, and enable the **Page** location.
-2. `npm run build`
-3. `npm run upload` and pick the app definition. Install the app in the space and environment you want.
+You need a Contentful personal access token (Account settings > CMA tokens) with access to the organization.
 
-During development you can point the app definition at `http://localhost:5173` instead of uploading a bundle.
+1. `npm install`
+2. `npm run create-app-definition`. Answer the prompts: pick the organization, name the app, select the **Page**
+   location (and optionally show it in the main navigation). Your token, organization ID and app definition ID are
+   cached in `.env`, which is git-ignored.
+3. `npm run deploy` builds the app and uploads `dist/` as the active bundle. Run it again after every change.
+4. `npm run install-app` opens Contentful in the browser: choose the space and environment, then **Install**.
+5. Open **Apps** in the top bar and pick **GraphQL Query Generator** (or the name you chose).
+
+The app reads the content types of the environment it is opened in, so one installation per environment is enough;
+there is no configuration screen. For CI, set `CONTENTFUL_ORG_ID`, `CONTENTFUL_APP_DEF_ID` and
+`CONTENTFUL_ACCESS_TOKEN` (see `.env.example`) and run `npm run deploy-ci`.
+
+To work against Contentful without uploading, run `npm run dev` and set the app definition's frontend URL to
+`http://localhost:5173` in the app settings (`npm run open-settings`).
 
 ## How generation works
 
@@ -43,14 +56,19 @@ All the logic is in `src/lib/queryGenerator.ts`, a pure module with no React or 
   [schema generation rules](https://www.contentful.com/developers/docs/references/graphql/):
   content type IDs become PascalCase type names, prefixed with `ContentType` when they start with a digit or hit a
   reserved name (`location` → `ContentTypeLocation`). Field IDs become lower camelCase.
-- **Depth** counts levels of linked entries. When the depth is exhausted, a link falls back to `sys { id }`
-  (plus `__typename` when entry metadata is on).
+- **Depth** counts levels of linked entries. When the depth is exhausted, a link falls back to `sys { id }` and
+  `__typename`.
+- **Published model only**: the GraphQL schema is built from published content types, so never published ones are
+  hidden. For a content type with unpublished changes, the last published snapshot is used when Contentful provides
+  one (master environment); otherwise the draft is used and the app says so.
 - **References** are rendered according to their GraphQL type:
   - constrained to one content type → that type's fields directly;
   - constrained to several content types → a union: `__typename` + `... on Type` fragments, and
     `... on Entry { sys { id } }` for the fallback;
-  - unconstrained, and every Rich Text `links.entries.*` list → the `Entry` interface: `sys` directly, content
-    type fields through fragments.
+  - every Rich Text `links.entries.*` list → the `Entry` interface: `sys` directly, content type fields through
+    fragments;
+  - unconstrained (no "accept only specified entry type" validation) → never expanded, only `sys { id }` and
+    `__typename`, with a warning. Expanding it would add every content type of the environment at every level.
 - **Location** fields select `lat` and `lon`. **Assets** select `sys { id }`, `url`, `title`, `description`,
   `width`, `height`, `contentType`, `fileName` and `size`.
 
@@ -60,10 +78,14 @@ All the logic is in `src/lib/queryGenerator.ts`, a pure module with no React or 
 option set) against a hand-written schema that mirrors what Contentful generates for the test model. When you add
 support for a new field shape, add it to that model and schema first.
 
-## Known limitations
+## Contentful limits
 
-- Unconstrained references expand into every content type of the environment, which grows very fast with depth.
-- The complexity shown is an internal estimate, not Contentful's calculation (limit 11,000), and the 8 KB query
-  size limit is not checked yet.
-- Content types are loaded in their current (possibly draft) state; the GraphQL schema only reflects published
-  versions.
+The GraphQL Content API rejects queries above
+[11,000 in complexity or 8 KB in size](https://www.contentful.com/developers/docs/references/graphql/).
+
+- Every collection gets an explicit `limit` (root and nested limits are set in the UI, 10 by default).
+- **Complexity** is computed like Contentful does: the product of the enclosing list limits for every entry or asset
+  link, and for Rich Text the sum of the `size.max` node validations (1,000 when there are none).
+- **Size** is shown formatted and minified. "Copy minified" copies the query with whitespace stripped, which is what
+  counts toward the 8 KB limit.
+- Cycles in the content model (A → B → A) are reported even when the selected depth does not reach them.

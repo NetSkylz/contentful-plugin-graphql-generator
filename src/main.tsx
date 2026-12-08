@@ -1,6 +1,6 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
-import { init } from '@contentful/app-sdk';
+import { init, type PageAppSDK } from '@contentful/app-sdk';
 import { GlobalStyles } from '@contentful/f36-components';
 import { App } from './App';
 
@@ -12,7 +12,7 @@ if (!rootElement) {
 
 const root = ReactDOM.createRoot(rootElement);
 
-function renderApp(sdk?: Parameters<typeof App>[0]['sdk']) {
+function renderApp(sdk?: PageAppSDK) {
   root.render(
     <React.StrictMode>
       <GlobalStyles />
@@ -26,7 +26,7 @@ function renderApp(sdk?: Parameters<typeof App>[0]['sdk']) {
 const isInsideContentful = window.self !== window.top;
 
 if (isInsideContentful) {
-  init((sdk) => renderApp(sdk as unknown as Parameters<typeof App>[0]['sdk']));
+  init((sdk) => renderApp(sdk as PageAppSDK));
 } else {
   renderApp();
 }

@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { type ContentfulContentType, generateQuery, toGraphqlFieldName, toGraphqlTypeName, toRootFieldName } from './queryGenerator';
+import {
+  type ContentfulContentType,
+  generateQuery,
+  QUERY_COMPLEXITY_LIMIT,
+  toGraphqlFieldName,
+  toGraphqlTypeName,
+  toRootFieldName,
+} from './queryGenerator';
 
 const contentTypes: ContentfulContentType[] = [
   {
@@ -24,7 +31,13 @@ const contentTypes: ContentfulContentType[] = [
     fields: [
       { id: 'name', name: 'Name', type: 'Symbol' },
       { id: 'avatar', name: 'Avatar', type: 'Link', linkType: 'Asset' },
-      { id: 'favoritePost', name: 'Favorite post', type: 'Link', linkType: 'Entry', validations: [{ linkContentType: ['blogPost'] }] },
+      {
+        id: 'favoritePost',
+        name: 'Favorite post',
+        type: 'Link',
+        linkType: 'Entry',
+        validations: [{ linkContentType: ['blogPost'] }],
+      },
     ],
   },
   {
@@ -75,7 +88,9 @@ describe('generateQuery', () => {
 
     expect(result.query).toContain('query GetBlogPostById($id: String!)');
     expect(result.query).toContain('author {\n      sys {\n        id\n      }\n      __typename\n      name');
-    expect(result.query).toContain('favoritePost {\n        sys {\n          id\n        }\n        __typename\n      }');
+    expect(result.query).toContain(
+      'favoritePost {\n        sys {\n          id\n        }\n        __typename\n      }',
+    );
   });
 
   it('generates body-only output without an operation wrapper', () => {
@@ -120,6 +135,34 @@ describe('generateQuery', () => {
     expect(result.query).toContain('body {\n  json\n  links');
     expect(result.query).toContain('assets {\n      block');
     expect(result.query).toContain('entries {\n      block');
+  });
+
+  it('warns about cycles in the model even when the depth does not reach them', () => {
+    const result = generateQuery(contentTypes, {
+      contentTypeId: 'blogPost',
+      queryMode: 'single',
+      outputMode: 'body',
+      depth: 1,
+      includeEntryMetadata: false,
+      includeAdditionalSystemFields: false,
+    });
+
+    expect(result.warnings.filter((warning) => warning.startsWith('Recursive'))).toEqual([
+      'Recursive reference structure detected: BlogPost -> Author -> BlogPost. Output is limited by depth 1.',
+    ]);
+  });
+
+  it('always adds __typename to unexpanded links', () => {
+    const result = generateQuery(contentTypes, {
+      contentTypeId: 'blogPost',
+      queryMode: 'single',
+      outputMode: 'body',
+      depth: 1,
+      includeEntryMetadata: false,
+      includeAdditionalSystemFields: false,
+    });
+
+    expect(result.query).toContain('author {\n  sys {\n    id\n  }\n  __typename\n}');
   });
 
   it('warns about recursive structures', () => {
@@ -171,5 +214,104 @@ describe('Contentful naming rules', () => {
     ['url_slug', 'urlSlug'],
   ])('field %s -> %s', (id, fieldName) => {
     expect(toGraphqlFieldName(id)).toBe(fieldName);
+  });
+});
+
+describe('Contentful limits', () => {
+  const lessons: ContentfulContentType[] = [
+    {
+      sys: { id: 'lesson' },
+      name: 'Lesson',
+      fields: [
+        { id: 'title', name: 'Title', type: 'Symbol' },
+        { id: 'images', name: 'Images', type: 'Array', items: { type: 'Link', linkType: 'Asset' } },
+      ],
+    },
+  ];
+
+  const base = {
+    contentTypeId: 'lesson',
+    queryMode: 'collection' as const,
+    outputMode: 'full' as const,
+    depth: 1,
+    includeEntryMetadata: false,
+    includeAdditionalSystemFields: false,
+  };
+
+  it('computes complexity like Contentful: 20 lessons + 20 x 10 images = 220', () => {
+    const result = generateQuery(lessons, { ...base, rootCollectionLimit: 20, nestedCollectionLimit: 10 });
+
+    expect(result.query).toContain('lessonCollection(limit: 20)');
+    expect(result.query).toContain('imagesCollection(limit: 10)');
+    expect(result.metrics.complexity).toBe(220);
+  });
+
+  it('counts a single entry query as 1 at the root', () => {
+    const result = generateQuery(lessons, { ...base, queryMode: 'single', nestedCollectionLimit: 10 });
+
+    expect(result.metrics.complexity).toBe(11);
+  });
+
+  it('counts Rich Text links as 1000 by default, or the sum of node size limits', () => {
+    const withRichText = (validations?: unknown[]): ContentfulContentType[] => [
+      { sys: { id: 'page' }, name: 'Page', fields: [{ id: 'body', name: 'Body', type: 'RichText', validations }] },
+    ];
+    const single = { ...base, contentTypeId: 'page', queryMode: 'single' as const };
+
+    expect(generateQuery(withRichText(), single).metrics.complexity).toBe(1001);
+    expect(
+      generateQuery(
+        withRichText([
+          { nodes: { 'embedded-entry-block': [{ size: { max: 5 } }], 'embedded-asset-block': [{ size: { max: 3 } }] } },
+        ]),
+        single,
+      ).metrics.complexity,
+    ).toBe(9);
+  });
+
+  it('warns when complexity exceeds the Contentful limit', () => {
+    const result = generateQuery(lessons, { ...base, rootCollectionLimit: 1000, nestedCollectionLimit: 100 });
+
+    expect(result.metrics.complexity).toBeGreaterThan(QUERY_COMPLEXITY_LIMIT);
+    expect(result.warnings.some((warning) => warning.includes('TOO_COMPLEX_QUERY'))).toBe(true);
+  });
+
+  it('returns a minified query and its size', () => {
+    const result = generateQuery(lessons, base);
+
+    expect(result.minifiedQuery).toBe(
+      'query GetLessonCollection{lessonCollection(limit:10){items{title imagesCollection(limit:10){items{sys{id}url title description width height contentType fileName size}}}}}',
+    );
+    expect(result.metrics.minifiedByteSize).toBe(result.minifiedQuery.length);
+    expect(result.metrics.byteSize).toBeGreaterThan(result.metrics.minifiedByteSize);
+  });
+});
+
+describe('unconstrained references', () => {
+  const model: ContentfulContentType[] = [
+    {
+      sys: { id: 'page' },
+      name: 'Page',
+      fields: [
+        { id: 'anything', name: 'Anything', type: 'Link', linkType: 'Entry' },
+        { id: 'body', name: 'Body', type: 'RichText' },
+      ],
+    },
+    { sys: { id: 'other' }, name: 'Other', fields: [{ id: 'title', name: 'Title', type: 'Symbol' }] },
+  ];
+
+  it('are not expanded, even with depth left, and say why', () => {
+    const result = generateQuery(model, {
+      contentTypeId: 'page',
+      queryMode: 'single',
+      outputMode: 'body',
+      depth: 4,
+      includeEntryMetadata: false,
+      includeAdditionalSystemFields: false,
+    });
+
+    expect(result.query).toContain('anything {\n  sys {\n    id\n  }\n  __typename\n}');
+    expect(result.query).not.toContain('... on Other');
+    expect(result.warnings.some((warning) => warning.includes('"Anything" accepts any content type'))).toBe(true);
   });
 });
