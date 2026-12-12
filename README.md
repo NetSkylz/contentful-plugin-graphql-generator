@@ -24,25 +24,25 @@ Contentful it loads the content types of the current environment through the App
 
 ## Scripts
 
-| Command                         | What it does                                                    |
-| ------------------------------- | --------------------------------------------------------------- |
-| `npm run dev`                   | Start the Vite dev server                                       |
-| `npm test`                      | Run the test suite once (Vitest)                                |
-| `npm run check`                 | Type-check, lint, check formatting and run the tests (as in CI) |
-| `npm run format`                | Format every file with Prettier                                 |
-| `npm run build`                 | Type-check (`tsc -b`) and build into `dist/`                    |
-| `npm run create-app-definition` | Create the app definition in your Contentful organization       |
-| `npm run deploy`                | Build and upload `dist/` as the active app bundle               |
-| `npm run install-app`           | Open the picker to install the app in a space and environment   |
-| `npm run setup-app`             | Create (first run), deploy and install the app from `.env`      |
-| `npm run deploy-ci`             | Build and upload without prompts, from environment variables    |
-| `npm run open-settings`         | Open the app definition settings in Contentful                  |
+| Command                         | What it does                                                  |
+| ------------------------------- | ------------------------------------------------------------- |
+| `npm run dev`                   | Start the Vite dev server                                     |
+| `npm test`                      | Run the test suite once (Vitest)                              |
+| `npm run check`                 | Type-check, lint, check formatting and run the tests          |
+| `npm run format`                | Format every file with Prettier                               |
+| `npm run build`                 | Type-check (`tsc -b`) and build into `dist/`                  |
+| `npm run create-app-definition` | Create the app definition in your Contentful organization     |
+| `npm run deploy`                | Build and upload `dist/` as the active app bundle             |
+| `npm run install-app`           | Open the picker to install the app in a space and environment |
+| `npm run setup-app`             | Create (first run), deploy and install the app from `.env`    |
+| `npm run deploy-ci`             | Build and upload without prompts, from environment variables  |
+| `npm run open-settings`         | Open the app definition settings in Contentful                |
 
 ## Building
 
 ```bash
 npm install
-npm run check      # optional: type-check, lint, format check and tests, as in CI
+npm run check      # optional: type-check, lint, format check and tests
 npm run build      # outputs the static bundle into dist/
 ```
 
