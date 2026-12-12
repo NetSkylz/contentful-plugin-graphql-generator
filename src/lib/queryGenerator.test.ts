@@ -137,18 +137,82 @@ describe('generateQuery', () => {
     expect(result.query).toContain('entries {\n      block');
   });
 
-  it('warns about cycles in the model even when the depth does not reach them', () => {
-    const result = generateQuery(contentTypes, {
-      contentTypeId: 'blogPost',
-      queryMode: 'single',
-      outputMode: 'body',
-      depth: 1,
-      includeEntryMetadata: false,
-      includeAdditionalSystemFields: false,
-    });
+  it('warns about a loop only once the depth makes the query select it again', () => {
+    const generate = (depth: number) =>
+      generateQuery(contentTypes, {
+        contentTypeId: 'blogPost',
+        queryMode: 'single',
+        outputMode: 'body',
+        depth,
+        includeEntryMetadata: false,
+        includeAdditionalSystemFields: false,
+      });
+    const recursiveWarnings = (depth: number) =>
+      generate(depth).warnings.filter((warning) => warning.startsWith('Recursive'));
 
-    expect(result.warnings.filter((warning) => warning.startsWith('Recursive'))).toEqual([
-      'Recursive reference structure detected: BlogPost -> Author -> BlogPost. Output is limited by depth 1.',
+    // Depth 1: references stop at sys and __typename. Depth 2: Author is expanded,
+    // its favoritePost stops at sys and __typename. Nothing loops yet.
+    expect(generate(1).referenceCycles).toEqual([]);
+    expect(recursiveWarnings(1)).toEqual([]);
+    expect(generate(2).referenceCycles).toEqual([]);
+    expect(recursiveWarnings(2)).toEqual([]);
+
+    // Depth 3: BlogPost is selected again inside Author.favoritePost.
+    expect(generate(3).referenceCycles).toEqual([['BlogPost', 'Author', 'BlogPost']]);
+    expect(recursiveWarnings(3)).toEqual([
+      'Recursive references: the query selects a content type again inside its own references (1 loop (BlogPost -> Author -> BlogPost)). Like every reference, they stop at sys and __typename at depth 3.',
+    ]);
+  });
+
+  it('sums up the expanded loops in a single warning, each loop listed once', () => {
+    const model: ContentfulContentType[] = [
+      {
+        sys: { id: 'page' },
+        name: 'Page',
+        fields: [
+          {
+            id: 'parent',
+            name: 'Parent',
+            type: 'Link',
+            linkType: 'Entry',
+            validations: [{ linkContentType: ['page'] }],
+          },
+          { id: 'cta', name: 'CTA', type: 'Link', linkType: 'Entry', validations: [{ linkContentType: ['cta'] }] },
+        ],
+      },
+      {
+        sys: { id: 'cta' },
+        name: 'CTA',
+        fields: [
+          {
+            id: 'target',
+            name: 'Target',
+            type: 'Link',
+            linkType: 'Entry',
+            validations: [{ linkContentType: ['page'] }],
+          },
+        ],
+      },
+    ];
+    const generate = (depth: number) =>
+      generateQuery(model, {
+        contentTypeId: 'page',
+        queryMode: 'single',
+        outputMode: 'body',
+        depth,
+        includeEntryMetadata: false,
+        includeAdditionalSystemFields: false,
+      });
+
+    expect(generate(1).referenceCycles).toEqual([]);
+    expect(generate(2).referenceCycles).toEqual([['Page', 'Page']]);
+
+    const atDepth3 = generate(3);
+    expect(atDepth3.referenceCycles).toHaveLength(2);
+    expect(atDepth3.referenceCycles).toContainEqual(['Page', 'Page']);
+    expect(atDepth3.referenceCycles).toContainEqual(['Page', 'Cta', 'Page']);
+    expect(atDepth3.warnings.filter((warning) => warning.startsWith('Recursive'))).toEqual([
+      'Recursive references: the query selects a content type again inside its own references (2 loops). Like every reference, they stop at sys and __typename at depth 3.',
     ]);
   });
 
@@ -252,21 +316,164 @@ describe('Contentful limits', () => {
     expect(result.metrics.complexity).toBe(11);
   });
 
-  it('counts Rich Text links as 1000 by default, or the sum of node size limits', () => {
+  describe('Rich Text links complexity', () => {
     const withRichText = (validations?: unknown[]): ContentfulContentType[] => [
       { sys: { id: 'page' }, name: 'Page', fields: [{ id: 'body', name: 'Body', type: 'RichText', validations }] },
     ];
     const single = { ...base, contentTypeId: 'page', queryMode: 'single' as const };
+    const complexity = (validations?: unknown[]) => generateQuery(withRichText(validations), single).metrics.complexity;
+    const allLimits = {
+      'entry-hyperlink': [{ size: { max: 2 } }],
+      'asset-hyperlink': [{ size: { max: 1 } }],
+      'embedded-entry-block': [{ linkContentType: ['page'] }, { size: { max: 5 } }],
+      'embedded-entry-inline': [{ size: { max: 4 } }],
+      'embedded-asset-block': [{ size: { max: 3 } }],
+    };
 
-    expect(generateQuery(withRichText(), single).metrics.complexity).toBe(1001);
-    expect(
-      generateQuery(
-        withRichText([
+    it('counts 1000 when no limit is set', () => {
+      expect(complexity()).toBe(1001);
+    });
+
+    it('sums the limit of every link node type', () => {
+      expect(complexity([{ nodes: allLimits }])).toBe(1 + 15);
+    });
+
+    it('counts 1000 when an enabled link node type has no limit', () => {
+      const withoutInline = Object.fromEntries(
+        Object.entries(allLimits).filter(([nodeType]) => nodeType !== 'embedded-entry-inline'),
+      );
+      expect(complexity([{ nodes: withoutInline }])).toBe(1001);
+    });
+
+    it('ignores link node types disabled by enabledNodeTypes', () => {
+      expect(
+        complexity([
+          { enabledNodeTypes: ['paragraph', 'embedded-entry-block', 'embedded-asset-block'] },
           { nodes: { 'embedded-entry-block': [{ size: { max: 5 } }], 'embedded-asset-block': [{ size: { max: 3 } }] } },
         ]),
-        single,
-      ).metrics.complexity,
-    ).toBe(9);
+      ).toBe(1 + 8);
+    });
+
+    it('counts 0 links when no link node type is enabled', () => {
+      expect(complexity([{ enabledNodeTypes: ['paragraph', 'hyperlink'] }])).toBe(1);
+    });
+  });
+
+  describe('Rich Text links selection by node type', () => {
+    const model = (validations: unknown[]): ContentfulContentType[] => [
+      {
+        sys: { id: 'page' },
+        name: 'Page',
+        fields: [
+          { id: 'title', name: 'Title', type: 'Symbol' },
+          { id: 'body', name: 'Body', type: 'RichText', validations },
+        ],
+      },
+      { sys: { id: 'cta' }, name: 'CTA', fields: [{ id: 'label', name: 'Label', type: 'Symbol' }] },
+      { sys: { id: 'quote' }, name: 'Quote', fields: [{ id: 'author', name: 'Author', type: 'Symbol' }] },
+    ];
+    const render = (validations: unknown[]) =>
+      generateQuery(model(validations), {
+        contentTypeId: 'page',
+        queryMode: 'single',
+        outputMode: 'body',
+        depth: 2,
+        includeEntryMetadata: false,
+        includeAdditionalSystemFields: false,
+      }).query;
+    const bucket = (query: string, name: string) => {
+      const start = query.indexOf(`      ${name} {`, query.indexOf('entries {'));
+      return start === -1 ? '' : query.slice(start, query.indexOf('\n      }', start));
+    };
+
+    it('expands in each bucket only the content types its node type allows', () => {
+      const query = render([
+        {
+          nodes: {
+            'embedded-entry-block': [{ linkContentType: ['quote'] }],
+            'embedded-entry-inline': [{ linkContentType: ['cta'] }],
+            'entry-hyperlink': [{ linkContentType: ['page'] }],
+          },
+        },
+      ]);
+
+      expect(bucket(query, 'block')).toContain('... on Quote');
+      expect(bucket(query, 'block')).not.toContain('... on Cta');
+      expect(bucket(query, 'inline')).toContain('... on Cta');
+      expect(bucket(query, 'inline')).not.toContain('... on Quote');
+      expect(bucket(query, 'hyperlink')).toContain('... on Page');
+      expect(bucket(query, 'hyperlink')).not.toContain('... on Cta');
+    });
+
+    it('falls back to the field-level linkContentType for a node type without its own', () => {
+      const query = render([
+        { linkContentType: ['quote'] },
+        { nodes: { 'embedded-entry-inline': [{ linkContentType: ['cta'] }] } },
+      ]);
+
+      expect(bucket(query, 'block')).toContain('... on Quote');
+      expect(bucket(query, 'inline')).toContain('... on Cta');
+      expect(bucket(query, 'inline')).not.toContain('... on Quote');
+    });
+
+    it('omits the buckets of node types disabled with enabledNodeTypes', () => {
+      const query = render([
+        { enabledNodeTypes: ['paragraph', 'embedded-entry-inline', 'embedded-asset-block'] },
+        { nodes: { 'embedded-entry-inline': [{ linkContentType: ['cta'] }] } },
+      ]);
+
+      expect(query).toContain('assets {\n      block {');
+      expect(query).not.toMatch(/assets \{[\s\S]*hyperlink \{[\s\S]*entries \{/);
+      expect(bucket(query, 'inline')).toContain('... on Cta');
+      expect(bucket(query, 'block')).toBe('');
+      expect(bucket(query, 'hyperlink')).toBe('');
+    });
+
+    it('reports the link limits of each selected Rich Text field, read from the model', () => {
+      const result = generateQuery(
+        model([
+          { enabledNodeTypes: ['paragraph', 'embedded-entry-block', 'embedded-entry-inline', 'entry-hyperlink'] },
+          {
+            nodes: {
+              'embedded-entry-block': [{ linkContentType: ['quote'] }, { size: { max: 5 } }],
+              'embedded-entry-inline': [{ size: { max: 3 } }],
+            },
+          },
+        ]),
+        {
+          contentTypeId: 'page',
+          queryMode: 'single',
+          outputMode: 'body',
+          depth: 1,
+          includeEntryMetadata: false,
+          includeAdditionalSystemFields: false,
+        },
+      );
+
+      expect(result.richTextFields).toEqual([
+        {
+          contentTypeId: 'page',
+          contentTypeName: 'Page',
+          fieldId: 'body',
+          fieldName: 'Body',
+          limits: {
+            'entry-hyperlink': null,
+            'asset-hyperlink': 'disabled',
+            'embedded-entry-block': 5,
+            'embedded-entry-inline': 3,
+            'embedded-asset-block': 'disabled',
+          },
+          countedLinks: 1000,
+        },
+      ]);
+    });
+
+    it('selects only json when no link node type is enabled', () => {
+      const query = render([{ enabledNodeTypes: ['paragraph', 'hyperlink'] }]);
+
+      expect(query).toContain('body {\n  json\n}');
+      expect(query).not.toContain('links');
+    });
   });
 
   it('warns when complexity exceeds the Contentful limit', () => {

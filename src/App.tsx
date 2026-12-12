@@ -16,22 +16,30 @@ import {
   Select,
   Spinner,
   Stack,
+  Table,
   Text,
+  TextInput,
   ToggleButton,
 } from '@contentful/f36-components';
 import tokens from '@contentful/f36-tokens';
 import { locations } from '@contentful/app-sdk';
+import { CycleWarning } from './components/CycleWarning';
 import { GraphqlCode } from './components/GraphqlCode';
 import { loadPublishedContentTypes } from './lib/loadContentTypes';
 import {
   DEFAULT_COLLECTION_LIMIT,
   formatKb,
+  clampLimit,
   generateQuery,
   QUERY_COMPLEXITY_LIMIT,
   QUERY_SIZE_LIMIT_BYTES,
+  RECURSIVE_REFERENCES_WARNING_PREFIX,
   type ContentfulContentType,
   type OutputMode,
   type QueryMode,
+  type RichTextFieldLimits,
+  type RichTextLinkLimit,
+  type RichTextLinkNodeType,
 } from './lib/queryGenerator';
 import { sampleContentTypes } from './lib/sampleContentTypes';
 
@@ -41,7 +49,13 @@ interface AppProps {
 }
 
 const DEPTHS = [1, 2, 3, 4];
-const COLLECTION_LIMITS = [1, 5, 10, 20, 50, 100, 1000];
+const RICH_TEXT_LINK_COLUMNS: { nodeType: RichTextLinkNodeType; label: string }[] = [
+  { nodeType: 'entry-hyperlink', label: 'Link to entry' },
+  { nodeType: 'asset-hyperlink', label: 'Link to asset' },
+  { nodeType: 'embedded-entry-block', label: 'Block entry' },
+  { nodeType: 'embedded-entry-inline', label: 'Inline entry' },
+  { nodeType: 'embedded-asset-block', label: 'Embedded asset' },
+];
 
 export function App({ sdk }: AppProps) {
   const [contentTypes, setContentTypes] = useState<ContentfulContentType[]>([]);
@@ -51,8 +65,11 @@ export function App({ sdk }: AppProps) {
   const [depth, setDepth] = useState(1);
   const [includeEntryMetadata, setIncludeEntryMetadata] = useState(false);
   const [includeAdditionalSystemFields, setIncludeAdditionalSystemFields] = useState(false);
-  const [rootCollectionLimit, setRootCollectionLimit] = useState(DEFAULT_COLLECTION_LIMIT);
-  const [nestedCollectionLimit, setNestedCollectionLimit] = useState(DEFAULT_COLLECTION_LIMIT);
+  // Kept as typed, so the field can be cleared while editing; read through clampLimit.
+  const [rootLimitInput, setRootLimitInput] = useState(String(DEFAULT_COLLECTION_LIMIT));
+  const [nestedLimitInput, setNestedLimitInput] = useState(String(DEFAULT_COLLECTION_LIMIT));
+  const rootCollectionLimit = parseLimit(rootLimitInput);
+  const nestedCollectionLimit = parseLimit(nestedLimitInput);
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
   const [loadNotices, setLoadNotices] = useState<string[]>([]);
@@ -233,13 +250,9 @@ export function App({ sdk }: AppProps) {
 
             <Flex gap="spacingS">
               {queryMode === 'collection' && (
-                <LimitSelect label="Root limit" value={rootCollectionLimit} onChange={setRootCollectionLimit} />
+                <LimitInput label="Root limit" value={rootLimitInput} onChange={setRootLimitInput} />
               )}
-              <LimitSelect
-                label="Nested collections limit"
-                value={nestedCollectionLimit}
-                onChange={setNestedCollectionLimit}
-              />
+              <LimitInput label="Nested collections limit" value={nestedLimitInput} onChange={setNestedLimitInput} />
             </Flex>
 
             <Stack flexDirection="column" alignItems="flex-start" spacing="spacingXs">
@@ -247,7 +260,7 @@ export function App({ sdk }: AppProps) {
                 isChecked={includeEntryMetadata}
                 onChange={(event) => setIncludeEntryMetadata(event.target.checked)}
               >
-                Add sys.id and __typename to expanded entries
+                Add sys.id &amp; __typename
               </Checkbox>
               <Checkbox
                 isChecked={includeAdditionalSystemFields}
@@ -305,13 +318,19 @@ export function App({ sdk }: AppProps) {
 
             {generated?.warnings.length ? (
               <Note variant="warning" title="Warnings">
-                {generated.warnings.map((warning) => (
-                  <Paragraph key={warning} marginBottom="none">
-                    {warning}
-                  </Paragraph>
-                ))}
+                {generated.warnings.map((warning) =>
+                  warning.startsWith(RECURSIVE_REFERENCES_WARNING_PREFIX) ? (
+                    <CycleWarning key={warning} message={warning} cycles={generated.referenceCycles} />
+                  ) : (
+                    <Paragraph key={warning} marginBottom="none">
+                      {warning}
+                    </Paragraph>
+                  ),
+                )}
               </Note>
             ) : null}
+
+            {generated?.richTextFields.length ? <RichTextLimits fields={generated.richTextFields} /> : null}
 
             {isLoading ? (
               <Flex alignItems="center" gap="spacingXs">
@@ -376,19 +395,76 @@ function SegmentedControl<T extends string>({ label, helpText, value, options, o
   );
 }
 
-function LimitSelect({ label, value, onChange }: { label: string; value: number; onChange: (value: number) => void }) {
+function parseLimit(value: string): number {
+  return clampLimit(value.trim() === '' ? undefined : Number(value));
+}
+
+function LimitInput({ label, value, onChange }: { label: string; value: string; onChange: (value: string) => void }) {
   return (
     <FormControl marginBottom="none">
       <FormControl.Label>{label}</FormControl.Label>
-      <Select size="small" value={String(value)} onChange={(event) => onChange(Number(event.target.value))}>
-        {COLLECTION_LIMITS.map((limit) => (
-          <Select.Option key={limit} value={String(limit)}>
-            {limit}
-          </Select.Option>
-        ))}
-      </Select>
+      <TextInput
+        size="small"
+        type="number"
+        min={1}
+        max={1000}
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+      />
     </FormControl>
   );
+}
+
+/**
+ * Link limits of the Rich Text fields in the query, as set in the content model.
+ * Contentful counts them in the query complexity; the query cannot lower them.
+ */
+function RichTextLimits({ fields }: { fields: RichTextFieldLimits[] }) {
+  return (
+    <Box>
+      <Text as="p" fontWeight="fontWeightDemiBold" marginBottom="spacing2Xs">
+        Rich Text link limits (content model)
+      </Text>
+      <Table aria-label="Rich Text link limits" style={{ fontSize: tokens.fontSizeS }}>
+        <Table.Head>
+          <Table.Row>
+            <Table.Cell>Field</Table.Cell>
+            {RICH_TEXT_LINK_COLUMNS.map(({ nodeType, label }) => (
+              <Table.Cell key={nodeType}>{label}</Table.Cell>
+            ))}
+            <Table.Cell>Counted</Table.Cell>
+          </Table.Row>
+        </Table.Head>
+        <Table.Body>
+          {fields.map((field) => (
+            <Table.Row key={`${field.contentTypeId}.${field.fieldId}`}>
+              <Table.Cell>
+                {field.contentTypeName} › {field.fieldName}
+              </Table.Cell>
+              {RICH_TEXT_LINK_COLUMNS.map(({ nodeType }) => (
+                <Table.Cell key={nodeType}>{formatLinkLimit(field.limits[nodeType])}</Table.Cell>
+              ))}
+              <Table.Cell>
+                <Text fontColor={field.countedLinks >= 1000 ? 'red600' : 'gray900'}>{field.countedLinks}</Text>
+              </Table.Cell>
+            </Table.Row>
+          ))}
+        </Table.Body>
+      </Table>
+      <Text as="p" fontColor="gray600" fontSize="fontSizeS" marginTop="spacing2Xs">
+        Set in Contentful on the field: Validation › Limit number of…. A link type left without a limit counts as 1000,
+        and the query cannot lower these limits.
+      </Text>
+    </Box>
+  );
+}
+
+function formatLinkLimit(limit: RichTextLinkLimit): string {
+  if (limit === 'disabled') {
+    return 'Off';
+  }
+
+  return limit === null ? 'No limit' : String(limit);
 }
 
 function Metric({ label, value, isOverLimit = false }: { label: string; value: string; isOverLimit?: boolean }) {

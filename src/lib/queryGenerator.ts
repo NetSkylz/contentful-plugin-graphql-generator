@@ -44,11 +44,41 @@ export interface GeneratorOptions {
   nestedCollectionLimit?: number;
 }
 
+export type RichTextLinkNodeType =
+  'embedded-entry-block' | 'embedded-entry-inline' | 'entry-hyperlink' | 'embedded-asset-block' | 'asset-hyperlink';
+
+/**
+ * Link limit of one Rich Text node type, as set in the content model
+ * ("Limit number of ..." validation): a number, `null` when the node type is
+ * enabled without a limit, or `'disabled'` when the node type is turned off.
+ */
+export type RichTextLinkLimit = number | null | 'disabled';
+
+/** Link limits of a Rich Text field selected by the query, read from the content model. */
+export interface RichTextFieldLimits {
+  contentTypeId: string;
+  contentTypeName: string;
+  fieldId: string;
+  fieldName: string;
+  limits: Record<RichTextLinkNodeType, RichTextLinkLimit>;
+  /** What Contentful counts for the field's `links` in the query complexity. */
+  countedLinks: number;
+}
+
 export interface GeneratedQuery {
   query: string;
   /** Same query with every ignorable character stripped, ready to send. */
   minifiedQuery: string;
   warnings: string[];
+  /**
+   * Reference loops the query really expands: a content type selected again
+   * inside one of its own references, as GraphQL type names
+   * (`['Page', 'CallToAction', 'Page']`). Loops of the model that the chosen
+   * depth does not reach are not listed. Summed up in a single warning.
+   */
+  referenceCycles: string[][];
+  /** Link limits of every Rich Text field the query selects, read from the content model. */
+  richTextFields: RichTextFieldLimits[];
   metrics: {
     /** Maximum number of entries and assets the query can return, computed like Contentful does. */
     complexity: number;
@@ -76,6 +106,10 @@ interface GenerationContext {
   includeAdditionalSystemFields: boolean;
   nestedCollectionLimit: number;
   maxDepth: number;
+  /** Rich Text fields selected by the query, by `contentTypeId.fieldId`. */
+  richTextFields: Map<string, RichTextFieldLimits>;
+  /** Expanded reference loops, by canonical key (same loop seen from another type). */
+  expandedCycles: Map<string, string[]>;
 }
 
 /** Where a selection is rendered in the query tree. */
@@ -149,6 +183,8 @@ export function generateQuery(contentTypes: ContentfulContentType[], options: Ge
     includeAdditionalSystemFields: options.includeAdditionalSystemFields,
     nestedCollectionLimit: clampLimit(options.nestedCollectionLimit),
     maxDepth: depth,
+    expandedCycles: new Map(),
+    richTextFields: new Map(),
   };
 
   if (!rootType) {
@@ -156,13 +192,10 @@ export function generateQuery(contentTypes: ContentfulContentType[], options: Ge
       query: '',
       minifiedQuery: '',
       warnings: [`Content type "${options.contentTypeId}" could not be found in the current environment.`],
+      referenceCycles: [],
+      richTextFields: [],
       metrics: { ...context.metrics, lineCount: 0, byteSize: 0, minifiedByteSize: 0 },
     };
-  }
-
-  for (const cycle of findReferenceCycles(contentTypes, rootType.sys.id)) {
-    const cyclePath = cycle.map((contentTypeId) => toGraphqlTypeName(contentTypeId)).join(' -> ');
-    context.warnings.add(`Recursive reference structure detected: ${cyclePath}. Output is limited by depth ${depth}.`);
   }
 
   const rootMultiplier = options.queryMode === 'collection' ? rootCollectionLimit : 1;
@@ -175,6 +208,13 @@ export function generateQuery(contentTypes: ContentfulContentType[], options: Ge
   });
   const query =
     options.outputMode === 'body' ? body : wrapQuery(rootType, body, options.queryMode, rootCollectionLimit);
+  const referenceCycles = Array.from(context.expandedCycles.values()).map((cycle) =>
+    cycle.map((contentTypeId) => toGraphqlTypeName(contentTypeId)),
+  );
+  if (referenceCycles.length > 0) {
+    context.warnings.add(formatCycleWarning(referenceCycles, depth));
+  }
+
   const minifiedQuery = minifyQuery(query);
   const byteSize = utf8Length(query);
   const minifiedByteSize = utf8Length(minifiedQuery);
@@ -185,6 +225,8 @@ export function generateQuery(contentTypes: ContentfulContentType[], options: Ge
     query,
     minifiedQuery,
     warnings: Array.from(context.warnings),
+    referenceCycles,
+    richTextFields: Array.from(context.richTextFields.values()),
     metrics: {
       ...context.metrics,
       lineCount: query ? query.split('\n').length : 0,
@@ -192,6 +234,14 @@ export function generateQuery(contentTypes: ContentfulContentType[], options: Ge
       minifiedByteSize,
     },
   };
+}
+
+/** Prefix of the warning that sums up the reference loops, so a UI can find it. */
+export const RECURSIVE_REFERENCES_WARNING_PREFIX = 'Recursive references:';
+
+function formatCycleWarning(cycles: string[][], depth: number): string {
+  const loops = cycles.length === 1 ? `1 loop (${cycles[0].join(' -> ')})` : `${cycles.length} loops`;
+  return `${RECURSIVE_REFERENCES_WARNING_PREFIX} the query selects a content type again inside its own references (${loops}). Like every reference, they stop at sys and __typename at depth ${depth}.`;
 }
 
 export function clampDepth(depth: number): number {
@@ -442,9 +492,9 @@ function renderEntryLinkSelection(
   field: ContentfulField,
   context: GenerationContext,
   scope: Scope,
-  { isRichText = false }: { isRichText?: boolean } = {},
+  { isRichText = false, linkContentTypeIds }: { isRichText?: boolean; linkContentTypeIds?: string[] } = {},
 ): string {
-  const { targets, allowedIds } = getAllowedContentTypes(field, context);
+  const { targets, allowedIds } = getAllowedContentTypes(field, context, linkContentTypeIds);
   const position: EntryPosition =
     isRichText || allowedIds.length === 0 ? 'interface' : allowedIds.length === 1 ? 'concrete' : 'union';
 
@@ -488,62 +538,17 @@ function renderEntryLinkSelection(
 }
 
 function renderTargetSelection(target: ContentfulContentType, context: GenerationContext, scope: Scope): string {
+  // `scope.path` ends with `target`: an earlier occurrence means the query loops.
+  const loopStart = scope.path.slice(0, -1).lastIndexOf(target.sys.id);
+  if (loopStart !== -1) {
+    const cycle = scope.path.slice(loopStart);
+    const key = canonicalCycleKey(cycle);
+    if (!context.expandedCycles.has(key)) {
+      context.expandedCycles.set(key, cycle);
+    }
+  }
+
   return renderContentTypeSelection(target, context, scope);
-}
-
-/**
- * Reference cycles reachable from a content type, found on the model itself
- * (not only on the part the current depth reaches). Only links constrained
- * with `linkContentType` are followed, since the others are never expanded.
- * Each cycle is returned once, starting and ending on the same content type.
- */
-export function findReferenceCycles(contentTypes: ContentfulContentType[], rootId: string): string[][] {
-  const byId = new Map(contentTypes.map((contentType) => [contentType.sys.id, contentType]));
-  const cycles: string[][] = [];
-  const seen = new Set<string>();
-  const visited = new Set<string>();
-
-  const visit = (id: string, path: string[]) => {
-    const cycleStart = path.indexOf(id);
-    if (cycleStart !== -1) {
-      const cycle = [...path.slice(cycleStart), id];
-      const key = canonicalCycleKey(cycle);
-      if (!seen.has(key)) {
-        seen.add(key);
-        cycles.push(cycle);
-      }
-      return;
-    }
-
-    if (visited.has(id)) {
-      return;
-    }
-
-    const contentType = byId.get(id);
-    if (!contentType) {
-      return;
-    }
-
-    for (const targetId of linkedContentTypeIds(contentType)) {
-      visit(targetId, [...path, id]);
-    }
-    visited.add(id);
-  };
-
-  visit(rootId, []);
-  return cycles;
-}
-
-function linkedContentTypeIds(contentType: ContentfulContentType): string[] {
-  const ids = contentType.fields
-    .filter((field) => !field.omitted && !field.disabled)
-    .filter(
-      (field) =>
-        field.type === 'RichText' || field.type === 'Link' || (field.type === 'Array' && field.items?.type === 'Link'),
-    )
-    .flatMap((field) => extractLinkContentTypeIds([...(field.validations ?? []), ...(field.items?.validations ?? [])]));
-
-  return Array.from(new Set(ids));
 }
 
 function canonicalCycleKey(cycle: string[]): string {
@@ -552,63 +557,163 @@ function canonicalCycleKey(cycle: string[]): string {
   return rotations.sort()[0];
 }
 
+const RICH_TEXT_ENTRY_BUCKETS = [
+  { bucket: 'block', nodeType: 'embedded-entry-block' },
+  { bucket: 'inline', nodeType: 'embedded-entry-inline' },
+  { bucket: 'hyperlink', nodeType: 'entry-hyperlink' },
+] as const;
+
+const RICH_TEXT_ASSET_BUCKETS = [
+  { bucket: 'block', nodeType: 'embedded-asset-block' },
+  { bucket: 'hyperlink', nodeType: 'asset-hyperlink' },
+] as const;
+
+/**
+ * Selection of a Rich Text field. Each `links` bucket matches one node type,
+ * so it only selects what that node type can link to:
+ * - a node type disabled with `enabledNodeTypes` gets no bucket at all (no
+ *   bucket left: only `json`);
+ * - an entry bucket expands only the content types its own
+ *   `nodes.<type>[].linkContentType` allows (or, failing that, the ones
+ *   allowed on the field itself).
+ */
 function renderRichTextSelection(field: ContentfulField, context: GenerationContext, scope: Scope): string {
+  const { enabledNodeTypes, nodes } = getRichTextValidations(field);
+  const isEnabled = (nodeType: string) => !enabledNodeTypes || enabledNodeTypes.includes(nodeType);
+  recordRichTextField(field, context, scope);
+  const entryBuckets = RICH_TEXT_ENTRY_BUCKETS.filter(({ nodeType }) => isEnabled(nodeType));
+  const assetBuckets = RICH_TEXT_ASSET_BUCKETS.filter(({ nodeType }) => isEnabled(nodeType));
+
+  if (entryBuckets.length === 0 && assetBuckets.length === 0) {
+    return 'json';
+  }
+
   const linkLimit = getRichTextLinkLimit(field);
   const linkScope: Scope = { ...scope, multiplier: scope.multiplier * linkLimit };
 
   context.metrics.complexity += linkScope.multiplier;
 
-  const entrySelection = renderEntryLinkSelection(field, context, linkScope, { isRichText: true });
-  const assetSelection = renderAssetSelection(context);
+  const fieldLevelIds = extractLinkContentTypeIds(
+    (field.validations ?? []).filter((validation) => !hasNodes(validation)),
+  );
+  const groups: string[] = [];
 
-  return [
-    'json',
-    'links {',
-    '  assets {',
-    '    block {',
-    indent(assetSelection, 6),
-    '    }',
-    '    hyperlink {',
-    indent(assetSelection, 6),
-    '    }',
-    '  }',
-    '  entries {',
-    '    block {',
-    indent(entrySelection, 6),
-    '    }',
-    '    inline {',
-    indent(entrySelection, 6),
-    '    }',
-    '    hyperlink {',
-    indent(entrySelection, 6),
-    '    }',
-    '  }',
-    '}',
-  ].join('\n');
+  if (assetBuckets.length > 0) {
+    groups.push(
+      renderObjectField(
+        'assets',
+        assetBuckets.map(({ bucket }) => renderObjectField(bucket, renderAssetSelection(context))).join('\n'),
+      ),
+    );
+  }
+
+  if (entryBuckets.length > 0) {
+    groups.push(
+      renderObjectField(
+        'entries',
+        entryBuckets
+          .map(({ bucket, nodeType }) => {
+            const nodeIds = extractLinkContentTypeIds(nodes[nodeType]);
+            const selection = renderEntryLinkSelection(field, context, linkScope, {
+              isRichText: true,
+              linkContentTypeIds: nodeIds.length > 0 ? nodeIds : fieldLevelIds,
+            });
+            return renderObjectField(bucket, selection);
+          })
+          .join('\n'),
+      ),
+    );
+  }
+
+  return ['json', renderObjectField('links', groups.join('\n'))].join('\n');
+}
+
+function recordRichTextField(field: ContentfulField, context: GenerationContext, scope: Scope): void {
+  const contentTypeId = scope.path[scope.path.length - 1];
+  const key = `${contentTypeId}.${field.id}`;
+  if (context.richTextFields.has(key)) {
+    return;
+  }
+
+  const { enabledNodeTypes, nodes } = getRichTextValidations(field);
+  const limits = Object.fromEntries(
+    RICH_TEXT_LINK_NODE_TYPES.map((nodeType) => [
+      nodeType,
+      enabledNodeTypes && !enabledNodeTypes.includes(nodeType)
+        ? 'disabled'
+        : (getNodeSizeLimit(nodes[nodeType]) ?? null),
+    ]),
+  ) as Record<RichTextLinkNodeType, RichTextLinkLimit>;
+
+  context.richTextFields.set(key, {
+    contentTypeId,
+    contentTypeName: context.contentTypes.get(contentTypeId)?.name ?? contentTypeId,
+    fieldId: field.id,
+    fieldName: field.name,
+    limits,
+    countedLinks: getRichTextLinkLimit(field),
+  });
+}
+
+function hasNodes(validation: unknown): boolean {
+  const nodes = (validation as { nodes?: unknown })?.nodes;
+  return Boolean(nodes) && typeof nodes === 'object';
+}
+
+function getRichTextValidations(field: ContentfulField): {
+  enabledNodeTypes?: string[];
+  nodes: Record<string, unknown>;
+} {
+  const validations = (field.validations ?? []) as Array<{
+    enabledNodeTypes?: unknown;
+    nodes?: Record<string, unknown>;
+  }>;
+  const enabledNodeTypes = validations.find((validation) => Array.isArray(validation?.enabledNodeTypes))
+    ?.enabledNodeTypes as string[] | undefined;
+  const nodes = validations.find(hasNodes)?.nodes ?? {};
+
+  return { enabledNodeTypes, nodes };
 }
 
 /**
- * Contentful counts a Rich Text field as the sum of the maximum number of
- * linked entries and assets allowed by its validations (`nodes.*.size.max`),
- * or 1000 when no size is set.
+ * Rich Text node types that link to an entry or an asset. Each one can carry
+ * its own "Limit number of ..." validation (`nodes.<type>[].size.max`).
+ */
+const RICH_TEXT_LINK_NODE_TYPES: readonly RichTextLinkNodeType[] = [
+  'entry-hyperlink',
+  'asset-hyperlink',
+  'embedded-entry-block',
+  'embedded-entry-inline',
+  'embedded-asset-block',
+];
+
+/**
+ * Contentful counts the `links` of a Rich Text field as the maximum number of
+ * entries and assets it can link to: by default 1000 for all node types
+ * together. Each enabled link node type adds its own limit, or the default
+ * when it has none, so a single unlimited node type is enough to reach 1000.
+ * Node types disabled with `enabledNodeTypes` count for 0.
  */
 function getRichTextLinkLimit(field: ContentfulField): number {
-  const sizes = (field.validations ?? []).flatMap((validation) => {
-    const nodes = (validation as { nodes?: Record<string, unknown> })?.nodes;
-    if (!nodes || typeof nodes !== 'object') {
-      return [];
-    }
+  const { enabledNodeTypes, nodes } = getRichTextValidations(field);
 
-    return Object.values(nodes).flatMap((nodeValidations) =>
-      Array.isArray(nodeValidations)
-        ? nodeValidations
-            .map((nodeValidation) => (nodeValidation as { size?: { max?: unknown } })?.size?.max)
-            .filter((max): max is number => typeof max === 'number')
-        : [],
-    );
-  });
+  const total = RICH_TEXT_LINK_NODE_TYPES.filter((nodeType) => !enabledNodeTypes || enabledNodeTypes.includes(nodeType))
+    .map((nodeType) => getNodeSizeLimit(nodes[nodeType]) ?? DEFAULT_RICH_TEXT_LINK_LIMIT)
+    .reduce((sum, limit) => sum + limit, 0);
 
-  return sizes.length > 0 ? sizes.reduce((sum, max) => sum + max, 0) : DEFAULT_RICH_TEXT_LINK_LIMIT;
+  return Math.min(total, DEFAULT_RICH_TEXT_LINK_LIMIT);
+}
+
+function getNodeSizeLimit(nodeValidations: unknown): number | undefined {
+  if (!Array.isArray(nodeValidations)) {
+    return undefined;
+  }
+
+  const sizes = nodeValidations
+    .map((nodeValidation) => (nodeValidation as { size?: { max?: unknown } })?.size?.max)
+    .filter((max): max is number => typeof max === 'number');
+
+  return sizes.length > 0 ? Math.min(...sizes) : undefined;
 }
 
 function renderAssetSelection(context: GenerationContext): string {
@@ -637,9 +742,10 @@ function renderSysSelection(includeAdditionalSystemFields: boolean): string {
 function getAllowedContentTypes(
   field: ContentfulField,
   context: GenerationContext,
+  linkContentTypeIds?: string[],
 ): { targets: ContentfulContentType[]; allowedIds: string[] } {
   const validations = [...(field.validations ?? []), ...(field.items?.validations ?? [])];
-  const allowedIds = Array.from(new Set(extractLinkContentTypeIds(validations)));
+  const allowedIds = Array.from(new Set(linkContentTypeIds ?? extractLinkContentTypeIds(validations)));
 
   if (allowedIds.length === 0) {
     return { targets: Array.from(context.contentTypes.values()), allowedIds };

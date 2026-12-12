@@ -6,6 +6,12 @@ copy the result. Product requirements live in [`prd.md`](./prd.md).
 
 Built with React 19, [Forma 36](https://f36.contentful.com/) and Vite.
 
+## Prerequisites
+
+- Node.js 22 (see `.nvmrc`; run `nvm use`) and npm.
+- A Contentful account with access to the organization, and a personal access token (Account settings > CMA tokens)
+  to create and install the app.
+
 ## Getting started
 
 ```bash
@@ -28,10 +34,37 @@ Contentful it loads the content types of the current environment through the App
 | `npm run create-app-definition` | Create the app definition in your Contentful organization       |
 | `npm run deploy`                | Build and upload `dist/` as the active app bundle               |
 | `npm run install-app`           | Open the picker to install the app in a space and environment   |
+| `npm run setup-app`             | Create (first run), deploy and install the app from `.env`      |
+| `npm run deploy-ci`             | Build and upload without prompts, from environment variables    |
+| `npm run open-settings`         | Open the app definition settings in Contentful                  |
+
+## Building
+
+```bash
+npm install
+npm run check      # optional: type-check, lint, format check and tests, as in CI
+npm run build      # outputs the static bundle into dist/
+```
+
+`dist/` is what gets uploaded to Contentful. It is git-ignored and rebuilt by every deploy command below.
 
 ## Installing in Contentful
 
 You need a Contentful personal access token (Account settings > CMA tokens) with access to the organization.
+
+### Quick setup (one command)
+
+1. `cp .env.example .env` and fill `CONTENTFUL_ORG_ID`, `CONTENTFUL_SPACE_ID`, `CONTENTFUL_ENVIRONMENT_ID` and
+   `CONTENTFUL_ACCESS_TOKEN`. Leave `CONTENTFUL_APP_DEF_ID` empty the first time. Never commit `.env`.
+2. `npm install`
+3. `npm run setup-app`. On the first run it creates the app definition (Page location, shown in the main navigation)
+   and writes its ID back into `.env`. Every run then builds, uploads `dist/` as the active bundle and installs the
+   app in the space and environment from `.env`. It prints the URL of the app when it is done.
+
+To install in another environment (for example a sandbox), change `CONTENTFUL_ENVIRONMENT_ID` and run
+`npm run setup-app` again: the existing app definition is reused.
+
+### Step by step (interactive)
 
 1. `npm install`
 2. `npm run create-app-definition`. Answer the prompts: pick the organization, name the app, select the **Page**
@@ -47,6 +80,34 @@ there is no configuration screen. For CI, set `CONTENTFUL_ORG_ID`, `CONTENTFUL_A
 
 To work against Contentful without uploading, run `npm run dev` and set the app definition's frontend URL to
 `http://localhost:5173` in the app settings (`npm run open-settings`).
+
+## Using the app
+
+Open **Apps** in the Contentful top bar and pick **GraphQL Query Generator**. The query is regenerated on every
+change.
+
+| Setting                                       | Effect                                                                                                             |
+| --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| **Content type**                              | The content type to query. The list comes from the environment the app is opened in.                               |
+| **Query mode**                                | `Collection` queries `xxxCollection(limit: …)`; `Single by ID` queries `xxx(id: $id)`.                             |
+| **Output**                                    | `Full query` gives a complete `query { … }`; `Body only` gives the selection to paste.                             |
+| **Depth** (1–4)                               | How many levels of linked entries are expanded. Beyond it, links only get `sys { id }`.                            |
+| **Root limit** / **Nested collections limit** | Number fields (1–1000, 10 by default): the `limit` of the root collection and of every nested `…Collection` field. |
+| **Add sys.id & \_\_typename**                 | Adds `sys { id }` and `__typename` to every expanded entry.                                                        |
+| **Include all additional system fields**      | Adds every `sys` field (publication dates, versions…).                                                             |
+
+The panel on the right shows the query, its complexity and size against Contentful's limits, and any warning
+(unconstrained references, reference cycles, draft content types). **Copy** copies the formatted query, **Copy
+minified** the minified one.
+
+The **Rich Text link limits (content model)** table lists, for every Rich Text field in the query, the limit of each
+link type (link to entry, link to asset, block entry, inline entry, embedded asset) and what Contentful counts for the
+field. The limits are read from the field's "Limit number of…" validations: `No limit` counts as 1,000 and `Off` means
+the link type is disabled. A GraphQL query cannot lower them; change them on the field in Contentful.
+
+Typical workflow: pick the content type, start at depth 1, raise the depth until the references you need are
+expanded, check that complexity and minified size stay under the limits (lower the limits or the depth otherwise),
+copy the query and remove the fields you do not need.
 
 ## How generation works
 
